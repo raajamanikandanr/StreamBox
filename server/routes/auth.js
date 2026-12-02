@@ -1,14 +1,14 @@
 import { Router } from 'express';
 import { query } from '../db.js';
-import { sendSmsOtp, generateOtp, isSmsConfigured, getSmsConfig } from '../services/smsService.js';
+import { sendSmsOtp, verifyManagedOtp, generateOtp, isSmsConfigured, getSmsConfig } from '../services/smsService.js';
 
 const router = Router();
 
-// Store temporary OTPs in-memory: { otp, expiresAt, attempts, lastSentAt }
+// Store temporary OTPs in-memory: { otp, managedVerification, expiresAt, attempts, lastSentAt }
 const otpStore = new Map();
 
-// Helper to check OTP validity
-const checkOtpValidity = (digits10, inputOtp) => {
+// Helper to check OTP validity (supports local OTP store & Twilio Verify)
+const checkOtpValidity = async (digits10, inputOtp) => {
   const cleanOtp = (inputOtp || '').toString().trim();
   if (!cleanOtp || cleanOtp.length !== 6) {
     return { valid: false, error: 'Please enter a valid 6-digit verification code' };
@@ -31,6 +31,18 @@ const checkOtpValidity = (digits10, inputOtp) => {
     if (stored.attempts >= 5) {
       otpStore.delete(digits10);
       return { valid: false, error: 'Too many failed attempts. Please request a new OTP code.' };
+    }
+
+    if (stored.managedVerification && !isMasterOtp) {
+      const check = await verifyManagedOtp(digits10, cleanOtp);
+      if (!check.valid) {
+        stored.attempts = (stored.attempts || 0) + 1;
+        return {
+          valid: false,
+          error: check.error || 'Invalid verification code. Please check your SMS and try again.'
+        };
+      }
+      return { valid: true };
     }
 
     if (stored.otp !== cleanOtp && !isMasterOtp) {
@@ -117,12 +129,13 @@ router.post('/send-otp', async (req, res) => {
     const isDemo = digits10.startsWith('98765000');
     const otp = isDemo && !isSmsConfigured() ? '123456' : generateOtp();
 
-    // Dispatch via Fast2SMS SMS service
+    // Dispatch via configured SMS provider
     const smsResult = await sendSmsOtp(digits10, otp);
 
     // Save in in-memory OTP store (5 minutes expiration)
     otpStore.set(digits10, {
-      otp,
+      otp: smsResult.managedVerification ? null : otp,
+      managedVerification: Boolean(smsResult.managedVerification),
       expiresAt: Date.now() + 5 * 60 * 1000,
       attempts: 0,
       lastSentAt: Date.now()
@@ -132,7 +145,9 @@ router.post('/send-otp', async (req, res) => {
       success: true,
       message: smsResult.message || `OTP sent successfully to +91 ${digits10}`,
       mode: smsResult.mode,
-      ...(smsResult.mode === 'simulation' || isDemo ? { debugOtp: otp } : {}),
+      ...(smsResult.mode === 'simulation' || (isDemo && !smsResult.managedVerification)
+        ? { debugOtp: otp }
+        : {}),
       userExists
     });
   } catch (error) {
@@ -160,7 +175,7 @@ router.post('/register', async (req, res) => {
     const chosenPlan = validPlans.includes(planId) ? planId : 'super';
 
     // Verify OTP sent via SMS
-    const otpCheck = checkOtpValidity(digits10, otp);
+    const otpCheck = await checkOtpValidity(digits10, otp);
     if (!otpCheck.valid) {
       return res.status(400).json({ error: otpCheck.error });
     }
@@ -337,7 +352,7 @@ router.post('/verify-otp', async (req, res) => {
     }
 
     // Verify OTP code
-    const otpCheck = checkOtpValidity(digits10, otp);
+    const otpCheck = await checkOtpValidity(digits10, otp);
     if (!otpCheck.valid) {
       return res.status(400).json({ error: otpCheck.error });
     }
