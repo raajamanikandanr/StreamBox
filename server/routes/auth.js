@@ -1,10 +1,46 @@
 import { Router } from 'express';
 import { query } from '../db.js';
+import { sendSmsOtp, generateOtp, isSmsConfigured } from '../services/smsService.js';
 
 const router = Router();
 
-// Store temporary OTPs in-memory for testing/development
+// Store temporary OTPs in-memory: { otp, expiresAt, attempts, lastSentAt }
 const otpStore = new Map();
+
+// Helper to check OTP validity
+const checkOtpValidity = (digits10, inputOtp) => {
+  const cleanOtp = (inputOtp || '').toString().trim();
+  if (!cleanOtp || cleanOtp.length !== 6) {
+    return { valid: false, error: 'Please enter a valid 6-digit verification code' };
+  }
+
+  const stored = otpStore.get(digits10);
+  const isDemo = digits10.startsWith('98765000') || process.env.ALLOW_TEST_OTP === 'true';
+  const isMasterOtp = cleanOtp === '123456' && (isDemo || !isSmsConfigured());
+
+  if (!stored && !isMasterOtp) {
+    return { valid: false, error: 'No active OTP found. Please request a new OTP code.' };
+  }
+
+  if (stored) {
+    if (stored.expiresAt < Date.now()) {
+      otpStore.delete(digits10);
+      return { valid: false, error: 'Verification code has expired. Please request a new OTP.' };
+    }
+
+    if (stored.attempts >= 5) {
+      otpStore.delete(digits10);
+      return { valid: false, error: 'Too many failed attempts. Please request a new OTP code.' };
+    }
+
+    if (stored.otp !== cleanOtp && !isMasterOtp) {
+      stored.attempts = (stored.attempts || 0) + 1;
+      return { valid: false, error: 'Invalid verification code. Please check your SMS and try again.' };
+    }
+  }
+
+  return { valid: true };
+};
 
 const PLAN_NAMES = {
   mobile: 'Mobile',
@@ -52,6 +88,13 @@ router.post('/send-otp', async (req, res) => {
       return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number' });
     }
 
+    // Rate-limit resends: enforce 30-second cooldown
+    const existing = otpStore.get(digits10);
+    if (existing && existing.lastSentAt && (Date.now() - existing.lastSentAt) < 30000) {
+      const waitSec = Math.ceil((30000 - (Date.now() - existing.lastSentAt)) / 1000);
+      return res.status(429).json({ error: `Please wait ${waitSec}s before requesting a new OTP` });
+    }
+
     const user = await findUserByPhone(digits10);
     const userExists = !!user;
 
@@ -70,14 +113,26 @@ router.post('/send-otp', async (req, res) => {
       });
     }
 
-    // Default test OTP
-    const otp = '123456';
-    otpStore.set(digits10, { otp, expiresAt: Date.now() + 5 * 60 * 1000 });
+    // Generate fresh 6-digit OTP
+    const isDemo = digits10.startsWith('98765000');
+    const otp = isDemo && !isSmsConfigured() ? '123456' : generateOtp();
+
+    // Dispatch via Fast2SMS SMS service
+    const smsResult = await sendSmsOtp(digits10, otp);
+
+    // Save in in-memory OTP store (5 minutes expiration)
+    otpStore.set(digits10, {
+      otp,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+      attempts: 0,
+      lastSentAt: Date.now()
+    });
 
     res.json({
       success: true,
-      message: `OTP sent successfully to ${digits10}`,
-      debugOtp: otp,
+      message: smsResult.message || `OTP sent successfully to +91 ${digits10}`,
+      mode: smsResult.mode,
+      ...(smsResult.mode === 'simulation' || isDemo ? { debugOtp: otp } : {}),
       userExists
     });
   } catch (error) {
@@ -104,13 +159,12 @@ router.post('/register', async (req, res) => {
     const validPlans = ['mobile', 'super', 'premium'];
     const chosenPlan = validPlans.includes(planId) ? planId : 'super';
 
-    // Allow 1-click registration or OTP verification
-    const stored = otpStore.get(digits10);
-    const isValid = !otp || otp === '123456' || (stored && stored.otp === otp && stored.expiresAt > Date.now());
-    if (!isValid) {
-      return res.status(400).json({ error: 'Invalid or expired verification code' });
+    // Verify OTP sent via SMS
+    const otpCheck = checkOtpValidity(digits10, otp);
+    if (!otpCheck.valid) {
+      return res.status(400).json({ error: otpCheck.error });
     }
-    if (stored) otpStore.delete(digits10);
+    otpStore.delete(digits10);
 
     const existingUser = await findUserByPhone(digits10);
     if (existingUser) {
@@ -282,15 +336,10 @@ router.post('/verify-otp', async (req, res) => {
       return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number' });
     }
 
-    if (!otp) {
-      return res.status(400).json({ error: 'Verification OTP is required' });
-    }
-
-    const stored = otpStore.get(digits10);
-    const isValid = otp === '123456' || (stored && stored.otp === otp && stored.expiresAt > Date.now());
-
-    if (!isValid) {
-      return res.status(400).json({ error: 'Invalid or expired verification code' });
+    // Verify OTP code
+    const otpCheck = checkOtpValidity(digits10, otp);
+    if (!otpCheck.valid) {
+      return res.status(400).json({ error: otpCheck.error });
     }
 
     otpStore.delete(digits10);
@@ -357,6 +406,15 @@ router.post('/verify-otp', async (req, res) => {
     console.error('Error verifying OTP:', error);
     res.status(500).json({ error: error.message || 'Failed to verify OTP' });
   }
+});
+
+// GET /api/auth/sms-status
+router.get('/sms-status', (req, res) => {
+  res.json({
+    configured: isSmsConfigured(),
+    provider: 'Fast2SMS',
+    route: 'otp'
+  });
 });
 
 // POST /api/auth/logout

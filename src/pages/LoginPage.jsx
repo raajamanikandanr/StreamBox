@@ -87,29 +87,8 @@ const LoginPage = ({ initialMode = 'login' }) => {
     setFormError('');
     setNotRegisteredError(false);
 
-    if (mode === 'register') {
-      if (!fullName.trim()) {
-        setFormError('Please enter your full name');
-        return;
-      }
-      if (cleanDigits.length !== 10) {
-        setFormError('Please enter a valid 10-digit mobile number');
-        return;
-      }
-
-      try {
-        await registerUser({
-          name: fullName.trim(),
-          phone: cleanDigits,
-          planId: selectedPlan,
-          otp: '123456'
-        });
-        const from = location.state?.from?.pathname || '/';
-        const target = from === '/login' || from === '/register' ? '/' : from;
-        navigate(target, { replace: true });
-      } catch (err) {
-        setFormError(err.message || 'Registration failed. Please try again.');
-      }
+    if (mode === 'register' && !fullName.trim()) {
+      setFormError('Please enter your full name');
       return;
     }
 
@@ -126,6 +105,8 @@ const LoginPage = ({ initialMode = 'login' }) => {
       setOtpValue('');
       if (res?.debugOtp) {
         setDemoHint(`Demo OTP: ${res.debugOtp}`);
+      } else {
+        setDemoHint('');
       }
     } catch (err) {
       const msg = err.message || 'Operation failed';
@@ -168,10 +149,15 @@ const LoginPage = ({ initialMode = 'login' }) => {
     if (!canResend) return;
     setFormError('');
     try {
-      await sendOtp(cleanDigits, mode);
+      const res = await sendOtp(cleanDigits, mode);
       setCountdown(30);
       setCanResend(false);
       setOtpValue('');
+      if (res?.debugOtp) {
+        setDemoHint(`Demo OTP: ${res.debugOtp}`);
+      } else {
+        setDemoHint('');
+      }
     } catch (err) {
       setFormError(err.message || 'Failed to resend code.');
     }
@@ -354,8 +340,8 @@ const LoginPage = ({ initialMode = 'login' }) => {
               />
               <p className="text-[11px] text-text-muted">
                 {mode === 'login'
-                  ? 'Must be registered in database. Demo OTP is 123456.'
-                  : 'You will use this 10-digit number to log in.'}
+                  ? "We'll send a 6-digit verification code to your mobile via SMS."
+                  : 'A 6-digit verification code will be sent to your mobile via SMS.'}
               </p>
             </div>
 
@@ -411,7 +397,7 @@ const LoginPage = ({ initialMode = 'login' }) => {
               className="w-full text-base font-bold shadow-lg"
               disabled={cleanDigits.length !== 10 || (mode === 'register' && !fullName.trim())}
             >
-              {mode === 'login' ? 'Send OTP & Sign In' : 'Create Account & Start Watching'}
+              {mode === 'login' ? 'Send OTP via SMS' : 'Send OTP & Continue'}
             </Button>
           </form>
         )}
@@ -433,7 +419,7 @@ const LoginPage = ({ initialMode = 'login' }) => {
                 Change details
               </button>
               <div className="text-right">
-                <span className="text-xs text-text-primary font-mono font-bold block">{cleanDigits}</span>
+                <span className="text-xs text-text-primary font-mono font-bold block">+91 {cleanDigits}</span>
                 {mode === 'register' && (
                   <span className="text-[10px] text-blue-prime uppercase font-semibold">
                     Plan: {selectedPlan}
@@ -444,7 +430,7 @@ const LoginPage = ({ initialMode = 'login' }) => {
 
             <div className="space-y-3">
               <label className="block text-xs font-semibold uppercase tracking-wider text-text-muted text-center">
-                Enter 6-Digit Verification Code
+                Enter 6-Digit Code Sent via SMS
               </label>
 
               <OTPInput
