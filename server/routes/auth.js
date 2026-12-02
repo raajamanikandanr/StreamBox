@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { query } from '../db.js';
-import { sendSmsOtp, generateOtp, isSmsConfigured } from '../services/smsService.js';
+import { sendSmsOtp, generateOtp, isSmsConfigured, getSmsConfig } from '../services/smsService.js';
 
 const router = Router();
 
@@ -410,10 +410,12 @@ router.post('/verify-otp', async (req, res) => {
 
 // GET /api/auth/sms-status
 router.get('/sms-status', (req, res) => {
+  const smsConfig = getSmsConfig();
   res.json({
-    configured: isSmsConfigured(),
-    provider: 'Fast2SMS',
-    route: 'otp'
+    configured: smsConfig.configured,
+    mode: smsConfig.mode,
+    provider: smsConfig.provider,
+    route: smsConfig.route
   });
 });
 

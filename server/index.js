@@ -3,7 +3,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import { testConnection } from './db.js';
 import { seedDatabase } from './seed.js';
-import { isSmsConfigured } from './services/smsService.js';
+import { getSmsConfig } from './services/smsService.js';
 
 import moviesRouter from './routes/movies.js';
 import authRouter from './routes/auth.js';
@@ -36,12 +36,14 @@ app.use('/api/progress', progressRouter);
 // Health check & DB/SMS status
 app.get('/api/health', async (req, res) => {
   const dbConnected = await testConnection();
+  const smsConfig = getSmsConfig();
   res.json({
     status: 'ok',
     database: dbConnected ? 'connected' : 'disconnected',
     sms: {
-      provider: 'Fast2SMS',
-      status: isSmsConfigured() ? 'live' : 'simulation'
+      provider: smsConfig.provider,
+      route: smsConfig.route,
+      status: smsConfig.mode
     },
     timestamp: new Date().toISOString()
   });
