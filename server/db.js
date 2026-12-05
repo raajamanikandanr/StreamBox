@@ -28,6 +28,7 @@ const shouldEnableSsl = () => {
 };
 
 const getPoolConfig = (useSsl = shouldEnableSsl()) => {
+  const timeoutMs = parseInt(process.env.PG_CONNECTION_TIMEOUT_MS || '3000', 10);
   if (process.env.DATABASE_URL) {
     let url = process.env.DATABASE_URL;
     if (!useSsl && url.includes('sslmode=require')) {
@@ -36,6 +37,7 @@ const getPoolConfig = (useSsl = shouldEnableSsl()) => {
     return {
       connectionString: url,
       ssl: useSsl,
+      connectionTimeoutMillis: timeoutMs,
     };
   }
   return {
@@ -45,6 +47,7 @@ const getPoolConfig = (useSsl = shouldEnableSsl()) => {
     password: process.env.PGPASSWORD || '',
     database: process.env.PGDATABASE || 'streambox',
     ssl: useSsl,
+    connectionTimeoutMillis: timeoutMs,
   };
 };
 

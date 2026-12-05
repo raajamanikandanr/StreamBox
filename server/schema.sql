@@ -80,6 +80,15 @@ CREATE TABLE IF NOT EXISTS watch_progress (
   CONSTRAINT unique_user_movie UNIQUE (user_id, movie_id)
 );
 
+CREATE TABLE IF NOT EXISTS otp_codes (
+  phone VARCHAR(10) PRIMARY KEY,
+  otp VARCHAR(12),
+  managed_verification BOOLEAN DEFAULT false,
+  attempts INT DEFAULT 0,
+  expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  last_sent_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE INDEX IF NOT EXISTS idx_movies_status ON movies(status);
 CREATE INDEX IF NOT EXISTS idx_movies_plan ON movies(plan_required);
 CREATE INDEX IF NOT EXISTS idx_watch_progress_user ON watch_progress(user_id);

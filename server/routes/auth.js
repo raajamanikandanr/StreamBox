@@ -4,17 +4,132 @@ import { sendSmsOtp, verifyManagedOtp, generateOtp, isSmsConfigured, getSmsConfi
 
 const router = Router();
 
-// Store temporary OTPs in-memory: { otp, managedVerification, expiresAt, attempts, lastSentAt }
+// In-memory fallback OTP store if PostgreSQL is offline: { otp, managedVerification, expiresAt, attempts, lastSentAt }
 const otpStore = new Map();
+let otpTablePromise = null;
+let dbOfflineUntil = 0;
 
-// Helper to check OTP validity (supports local OTP store & Twilio Verify)
+const authQuery = async (sql, params = []) => {
+  if (Date.now() < dbOfflineUntil) {
+    throw new Error('Database temporarily offline');
+  }
+  try {
+    return await query(sql, params);
+  } catch (err) {
+    const code = err?.code || '';
+    const msg = (err?.message || '').toLowerCase();
+    if (
+      ['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EHOSTUNREACH', 'ECONNRESET'].includes(code) ||
+      msg.includes('timeout') ||
+      msg.includes('terminated unexpectedly')
+    ) {
+      dbOfflineUntil = Date.now() + 10000;
+    }
+    throw err;
+  }
+};
+
+const ensureOtpTable = async () => {
+  if (!otpTablePromise) {
+    otpTablePromise = authQuery(`
+      CREATE TABLE IF NOT EXISTS otp_codes (
+        phone VARCHAR(10) PRIMARY KEY,
+        otp VARCHAR(12),
+        managed_verification BOOLEAN DEFAULT false,
+        attempts INT DEFAULT 0,
+        expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        last_sent_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      )
+    `).catch((err) => {
+      otpTablePromise = null;
+      throw err;
+    });
+  }
+  return otpTablePromise;
+};
+
+const getStoredOtp = async (digits10) => {
+  try {
+    await ensureOtpTable();
+    const res = await authQuery(
+      `SELECT phone, otp, managed_verification, attempts,
+              EXTRACT(EPOCH FROM expires_at) * 1000 AS expires_ms,
+              EXTRACT(EPOCH FROM last_sent_at) * 1000 AS last_sent_ms
+       FROM otp_codes WHERE phone = $1 LIMIT 1`,
+      [digits10]
+    );
+    if (res.rows.length > 0) {
+      const row = res.rows[0];
+      return {
+        otp: row.otp,
+        managedVerification: Boolean(row.managed_verification),
+        attempts: Number(row.attempts || 0),
+        expiresAt: Number(row.expires_ms),
+        lastSentAt: Number(row.last_sent_ms)
+      };
+    }
+  } catch {
+    // Fall back to in-memory store if database is offline
+  }
+  return otpStore.get(digits10) || null;
+};
+
+const saveStoredOtp = async (digits10, record) => {
+  otpStore.set(digits10, record);
+  try {
+    await ensureOtpTable();
+    await authQuery(
+      `INSERT INTO otp_codes (phone, otp, managed_verification, attempts, expires_at, last_sent_at)
+       VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0), to_timestamp($6 / 1000.0))
+       ON CONFLICT (phone) DO UPDATE SET
+         otp = EXCLUDED.otp,
+         managed_verification = EXCLUDED.managed_verification,
+         attempts = EXCLUDED.attempts,
+         expires_at = EXCLUDED.expires_at,
+         last_sent_at = EXCLUDED.last_sent_at`,
+      [
+        digits10,
+        record.otp,
+        Boolean(record.managedVerification),
+        record.attempts || 0,
+        record.expiresAt,
+        record.lastSentAt
+      ]
+    );
+  } catch {
+    // Kept in in-memory otpStore when DB is offline
+  }
+};
+
+const incrementOtpAttempts = async (digits10, currentAttempts) => {
+  const mem = otpStore.get(digits10);
+  if (mem) mem.attempts = currentAttempts + 1;
+  try {
+    await ensureOtpTable();
+    await authQuery('UPDATE otp_codes SET attempts = attempts + 1 WHERE phone = $1', [digits10]);
+  } catch {
+    // Ignore DB offline error
+  }
+};
+
+const deleteStoredOtp = async (digits10) => {
+  otpStore.delete(digits10);
+  try {
+    await ensureOtpTable();
+    await authQuery('DELETE FROM otp_codes WHERE phone = $1', [digits10]);
+  } catch {
+    // Ignore DB offline error
+  }
+};
+
+// Helper to check OTP validity (supports PostgreSQL + in-memory OTP store & Twilio Verify)
 const checkOtpValidity = async (digits10, inputOtp) => {
   const cleanOtp = (inputOtp || '').toString().trim();
   if (!cleanOtp || cleanOtp.length !== 6) {
     return { valid: false, error: 'Please enter a valid 6-digit verification code' };
   }
 
-  const stored = otpStore.get(digits10);
+  const stored = await getStoredOtp(digits10);
   const isProd = process.env.NODE_ENV === 'production';
   const allowTestOtp = process.env.ALLOW_TEST_OTP === 'true';
   const allowSimulation = process.env.SMS_SIMULATION === 'true';
@@ -24,24 +139,29 @@ const checkOtpValidity = async (digits10, inputOtp) => {
     (allowTestOtp || (!isProd && (isDemo || !isSmsConfigured())) || (isProd && allowSimulation));
 
   if (!stored && !isMasterOtp) {
+    // If Twilio Verify is live and local OTP state was lost (e.g. server restart), verify directly with Twilio Verify
+    const smsConfig = getSmsConfig();
+    if (smsConfig.configured && smsConfig.usesManagedVerification) {
+      return verifyManagedOtp(digits10, cleanOtp);
+    }
     return { valid: false, error: 'No active OTP found. Please request a new OTP code.' };
   }
 
   if (stored) {
     if (stored.expiresAt < Date.now()) {
-      otpStore.delete(digits10);
+      await deleteStoredOtp(digits10);
       return { valid: false, error: 'Verification code has expired. Please request a new OTP.' };
     }
 
     if (stored.attempts >= 5) {
-      otpStore.delete(digits10);
+      await deleteStoredOtp(digits10);
       return { valid: false, error: 'Too many failed attempts. Please request a new OTP code.' };
     }
 
     if (stored.managedVerification && !isMasterOtp) {
       const check = await verifyManagedOtp(digits10, cleanOtp);
       if (!check.valid) {
-        stored.attempts = (stored.attempts || 0) + 1;
+        await incrementOtpAttempts(digits10, stored.attempts || 0);
         return {
           valid: false,
           error: check.error || 'Invalid verification code. Please check your SMS and try again.'
@@ -51,7 +171,7 @@ const checkOtpValidity = async (digits10, inputOtp) => {
     }
 
     if (stored.otp !== cleanOtp && !isMasterOtp) {
-      stored.attempts = (stored.attempts || 0) + 1;
+      await incrementOtpAttempts(digits10, stored.attempts || 0);
       return { valid: false, error: 'Invalid verification code. Please check your SMS and try again.' };
     }
   }
@@ -83,7 +203,7 @@ const memoryUsers = new Map([
 // Helper to query user with graceful fallback
 const findUserByPhone = async (phone) => {
   try {
-    const existing = await query(
+    const existing = await authQuery(
       'SELECT id, name, phone, role FROM users WHERE phone = $1 LIMIT 1',
       [phone]
     );
@@ -106,7 +226,7 @@ router.post('/send-otp', async (req, res) => {
     }
 
     // Rate-limit resends: enforce 30-second cooldown
-    const existing = otpStore.get(digits10);
+    const existing = await getStoredOtp(digits10);
     if (existing && existing.lastSentAt && (Date.now() - existing.lastSentAt) < 30000) {
       const waitSec = Math.ceil((30000 - (Date.now() - existing.lastSentAt)) / 1000);
       return res.status(429).json({ error: `Please wait ${waitSec}s before requesting a new OTP` });
@@ -139,8 +259,8 @@ router.post('/send-otp', async (req, res) => {
     // Dispatch via configured SMS provider
     const smsResult = await sendSmsOtp(digits10, otp);
 
-    // Save in in-memory OTP store (5 minutes expiration)
-    otpStore.set(digits10, {
+    // Save OTP state in PostgreSQL (and in-memory fallback) with 5-minute expiration
+    await saveStoredOtp(digits10, {
       otp: smsResult.managedVerification ? null : otp,
       managedVerification: Boolean(smsResult.managedVerification),
       expiresAt: Date.now() + 5 * 60 * 1000,
@@ -186,7 +306,7 @@ router.post('/register', async (req, res) => {
     if (!otpCheck.valid) {
       return res.status(400).json({ error: otpCheck.error });
     }
-    otpStore.delete(digits10);
+    await deleteStoredOtp(digits10);
 
     const existingUser = await findUserByPhone(digits10);
     if (existingUser) {
@@ -364,7 +484,7 @@ router.post('/verify-otp', async (req, res) => {
       return res.status(400).json({ error: otpCheck.error });
     }
 
-    otpStore.delete(digits10);
+    await deleteStoredOtp(digits10);
 
     const user = await findUserByPhone(digits10);
 

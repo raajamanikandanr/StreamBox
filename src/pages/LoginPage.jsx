@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { Film, Phone, User as UserIcon, ArrowLeft, RefreshCw, Sparkles, AlertCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -57,6 +57,7 @@ const LoginPage = ({ initialMode = 'login' }) => {
   const [formError, setFormError] = useState('');
   const [notRegisteredError, setNotRegisteredError] = useState(false);
   const [demoHint, setDemoHint] = useState('');
+  const submittingRef = useRef(false);
 
   // Resend countdown timer
   useEffect(() => {
@@ -117,32 +118,43 @@ const LoginPage = ({ initialMode = 'login' }) => {
     }
   };
 
-  const handleVerifyOtp = async (e) => {
-    if (e) e.preventDefault();
+  const submitOtpCode = async (code) => {
+    if (submittingRef.current || isLoading) return;
+
+    const cleanCode = (code || '').replace(/\D/g, '');
     setFormError('');
 
-    if (otpValue.length !== 6) {
+    if (cleanCode.length !== 6) {
       setFormError('Please enter the full 6-digit verification code');
       return;
     }
 
+    submittingRef.current = true;
     try {
       if (mode === 'register') {
         await registerUser({
           name: fullName.trim(),
           phone: cleanDigits,
           planId: selectedPlan,
-          otp: otpValue
+          otp: cleanCode
         });
+        navigate('/', { replace: true });
       } else {
-        await verifyOtp(cleanDigits, otpValue);
+        await verifyOtp(cleanDigits, cleanCode);
+        const from = location.state?.from?.pathname || '/';
+        const target = from === '/login' || from === '/register' ? '/' : from;
+        navigate(target, { replace: true });
       }
-      const from = location.state?.from?.pathname || '/';
-      const target = from === '/login' || from === '/register' ? '/' : from;
-      navigate(target, { replace: true });
     } catch (err) {
-      setFormError(err.message || 'Invalid OTP code. Please try again.');
+      setFormError(err.message || (mode === 'register' ? 'Registration failed' : 'Invalid OTP code. Please try again.'));
+    } finally {
+      submittingRef.current = false;
     }
+  };
+
+  const handleVerifyOtp = async (e) => {
+    if (e) e.preventDefault();
+    await submitOtpCode(otpValue);
   };
 
   const handleResend = async () => {
@@ -438,33 +450,9 @@ const LoginPage = ({ initialMode = 'login' }) => {
                 onChange={(val) => {
                   setOtpValue(val);
                   if (formError) setFormError('');
-                  if (val.length === 6) {
-                    setTimeout(() => {
-                      if (mode === 'register') {
-                        registerUser({
-                          name: fullName.trim(),
-                          phone: cleanDigits,
-                          planId: selectedPlan,
-                          otp: val
-                        })
-                          .then(() => {
-                            navigate('/', { replace: true });
-                          })
-                          .catch((err) => {
-                            setFormError(err.message || 'Registration failed');
-                          });
-                      } else {
-                        verifyOtp(cleanDigits, val)
-                          .then(() => {
-                            const from = location.state?.from?.pathname || '/';
-                            const target = from === '/login' || from === '/register' ? '/' : from;
-                            navigate(target, { replace: true });
-                          })
-                          .catch((err) => {
-                            setFormError(err.message || 'Invalid OTP code. Please try again.');
-                          });
-                      }
-                    }, 100);
+                  const digitsOnly = val.replace(/\D/g, '');
+                  if (digitsOnly.length === 6) {
+                    submitOtpCode(digitsOnly);
                   }
                 }}
                 error={formError}
@@ -484,7 +472,7 @@ const LoginPage = ({ initialMode = 'login' }) => {
               variant="primary"
               size="lg"
               isLoading={isLoading}
-              disabled={otpValue.length !== 6}
+              disabled={otpValue.replace(/\D/g, '').length !== 6 || isLoading}
               className="w-full text-base font-bold shadow-lg"
             >
               {mode === 'register' ? 'Complete Registration & Start Watching' : 'Verify & Enter Space'}
