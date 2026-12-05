@@ -3,46 +3,105 @@ import axios from 'axios';
 const isSet = (val, placeholder) =>
   Boolean(val && val.trim() !== '' && (!placeholder || val.trim() !== placeholder));
 
+const VERIFY_FRIENDLY_NAME = 'StreamBox';
+
+// In-memory cache of auto-resolved Verify Service SID keyed by auth credential fingerprint
+let cachedVerifyService = { authKey: null, sid: null };
+let verifyServicePromise = null;
+
+/**
+ * Resolve Twilio Basic Auth credentials from env vars.
+ * Supports Account SID + Auth Token, API Key SID (SK...) + Secret Key, or Account SID + Secret Key.
+ */
+const getTwilioCredentials = () => {
+  const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+  const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+  const apiKeySid = (process.env.TWILIO_API_KEY_SID || '').trim();
+  const apiKeySecret = (
+    process.env.TWILIO_API_KEY_SECRET ||
+    process.env.TWILIO_SECRET_KEY ||
+    ''
+  ).trim();
+
+  const hasApiKeySid = isSet(apiKeySid, 'YOUR_TWILIO_API_KEY_SID');
+  const hasApiKeySecret = isSet(apiKeySecret, 'YOUR_TWILIO_API_KEY_SECRET');
+  const hasAccountSid = isSet(accountSid, 'YOUR_TWILIO_ACCOUNT_SID');
+  const hasAuthToken = isSet(authToken, 'YOUR_TWILIO_AUTH_TOKEN');
+
+  const acAccountSid = hasAccountSid && accountSid.startsWith('AC') ? accountSid : '';
+
+  // Prefer explicit API Key SID + Secret when provided
+  if (hasApiKeySid && hasApiKeySecret) {
+    return {
+      hasCredentials: true,
+      username: apiKeySid,
+      password: apiKeySecret,
+      acAccountSid,
+      authType: 'api-key'
+    };
+  }
+
+  // Support Account SID (AC...) or API Key SID (SK...) paired with Auth Token / Secret Key
+  const secret = hasAuthToken ? authToken : hasApiKeySecret ? apiKeySecret : '';
+  if (hasAccountSid && secret) {
+    return {
+      hasCredentials: true,
+      username: accountSid,
+      password: secret,
+      acAccountSid,
+      authType: accountSid.startsWith('SK') ? 'api-key' : 'account-token'
+    };
+  }
+
+  return {
+    hasCredentials: false,
+    username: '',
+    password: '',
+    acAccountSid: '',
+    authType: 'none'
+  };
+};
+
 /**
  * Get active Twilio SMS configuration from environment variables
  */
 export const getSmsConfig = () => {
   const forceSimulation = process.env.SMS_SIMULATION === 'true';
-  const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
-  const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+  const creds = getTwilioCredentials();
+
   const verifyServiceSid = (process.env.TWILIO_VERIFY_SERVICE_SID || '').trim();
   const phoneNumber = (process.env.TWILIO_PHONE_NUMBER || '').trim();
   const messagingServiceSid = (process.env.TWILIO_MESSAGING_SERVICE_SID || '').trim();
 
-  const hasAccount =
-    isSet(accountSid, 'YOUR_TWILIO_ACCOUNT_SID') &&
-    isSet(authToken, 'YOUR_TWILIO_AUTH_TOKEN');
-
   const hasVerify = isSet(verifyServiceSid, 'YOUR_TWILIO_VERIFY_SERVICE_SID');
   const hasSender =
-    isSet(phoneNumber, 'YOUR_TWILIO_PHONE_NUMBER') ||
-    isSet(messagingServiceSid, 'YOUR_TWILIO_MESSAGING_SERVICE_SID');
+    Boolean(creds.acAccountSid) &&
+    (isSet(phoneNumber, 'YOUR_TWILIO_PHONE_NUMBER') ||
+      isSet(messagingServiceSid, 'YOUR_TWILIO_MESSAGING_SERVICE_SID'));
 
   const requestedMode = (process.env.TWILIO_MODE || 'auto').trim().toLowerCase();
   let route = 'unconfigured';
-  if (requestedMode === 'verify' && hasVerify) {
-    route = 'verify';
-  } else if (requestedMode === 'messaging' && hasSender) {
+
+  if (requestedMode === 'messaging' && hasSender) {
     route = 'messaging';
   } else if (hasVerify) {
     route = 'verify';
-  } else if (hasSender) {
+  } else if (requestedMode !== 'verify' && hasSender) {
     route = 'messaging';
+  } else if (creds.hasCredentials) {
+    // No Twilio phone number or pre-configured Verify SID needed: auto-provision Twilio Verify
+    route = 'verify-auto';
   }
 
-  const configured = hasAccount && route !== 'unconfigured' && !forceSimulation;
+  const configured = creds.hasCredentials && route !== 'unconfigured' && !forceSimulation;
 
   return {
     provider: 'Twilio',
     providerKey: 'twilio',
     route,
-    usesManagedVerification: configured && route === 'verify',
-    hasApiKey: hasAccount,
+    authType: creds.authType,
+    usesManagedVerification: configured && (route === 'verify' || route === 'verify-auto'),
+    hasApiKey: creds.hasCredentials,
     forceSimulation,
     configured,
     mode: configured ? 'live' : 'simulation'
@@ -83,10 +142,8 @@ const formatOtpMessage = (otp) => {
 /**
  * Build Basic Auth header for Twilio REST APIs
  */
-const getTwilioAuthHeader = () => {
-  const sid = process.env.TWILIO_ACCOUNT_SID.trim();
-  const token = process.env.TWILIO_AUTH_TOKEN.trim();
-  const encoded = Buffer.from(`${sid}:${token}`).toString('base64');
+const getTwilioAuthHeader = (creds = getTwilioCredentials()) => {
+  const encoded = Buffer.from(`${creds.username}:${creds.password}`).toString('base64');
   return `Basic ${encoded}`;
 };
 
@@ -101,7 +158,7 @@ const formatTwilioError = (err, fallbackMsg) => {
   console.error(`[Twilio Error${code ? ` ${code}` : ''}]:`, rawMessage);
 
   if (code === 20003) {
-    return `${rawMessage} (Check TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN.)`;
+    return `${rawMessage} (Check your Twilio SID and Auth Token / Secret Key in .env.)`;
   }
   if (code === 20404) {
     return `${rawMessage} (Verify that TWILIO_VERIFY_SERVICE_SID exists in your Twilio account.)`;
@@ -119,14 +176,91 @@ const formatTwilioError = (err, fallbackMsg) => {
 };
 
 /**
+ * Resolve TWILIO_VERIFY_SERVICE_SID or auto-create/reuse a Twilio Verify Service
+ * using only SID + Secret Key (no Twilio phone number required).
+ */
+const ensureVerifyServiceSid = async () => {
+  const explicitSid = (process.env.TWILIO_VERIFY_SERVICE_SID || '').trim();
+  if (isSet(explicitSid, 'YOUR_TWILIO_VERIFY_SERVICE_SID')) {
+    return explicitSid;
+  }
+
+  const creds = getTwilioCredentials();
+  if (!creds.hasCredentials) {
+    throw new Error('Twilio SID and Auth Token / Secret Key are not configured.');
+  }
+
+  const baseUrl = (process.env.TWILIO_VERIFY_BASE_URL || 'https://verify.twilio.com').replace(/\/+$/, '');
+  const authKey = `${baseUrl}|${creds.username}:${creds.password}`;
+  if (cachedVerifyService.authKey === authKey && cachedVerifyService.sid) {
+    return cachedVerifyService.sid;
+  }
+
+  if (verifyServicePromise) {
+    return verifyServicePromise;
+  }
+
+  verifyServicePromise = (async () => {
+    const authHeader = getTwilioAuthHeader(creds);
+
+    try {
+      const listRes = await axios.get(`${baseUrl}/v2/Services?PageSize=20`, {
+        headers: { Authorization: authHeader },
+        timeout: 15000
+      });
+
+      const services = Array.isArray(listRes.data?.services) ? listRes.data.services : [];
+      const existing =
+        services.find((svc) => svc.friendly_name === VERIFY_FRIENDLY_NAME) || services[0];
+
+      if (existing?.sid) {
+        cachedVerifyService = { authKey, sid: existing.sid };
+        console.log(`[Twilio Verify] Reusing Verify Service ${existing.sid} (${existing.friendly_name})`);
+        return existing.sid;
+      }
+
+      const params = new URLSearchParams();
+      params.append('FriendlyName', VERIFY_FRIENDLY_NAME);
+      params.append('CodeLength', '6');
+
+      const createRes = await axios.post(`${baseUrl}/v2/Services`, params.toString(), {
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        timeout: 15000
+      });
+
+      const newSid = createRes.data?.sid;
+      if (!newSid) {
+        throw new Error('Twilio did not return a Verify Service SID.');
+      }
+
+      cachedVerifyService = { authKey, sid: newSid };
+      console.log(
+        `[Twilio Verify] Auto-created Verify Service ${newSid}. You can optionally set TWILIO_VERIFY_SERVICE_SID=${newSid} in .env.`
+      );
+      return newSid;
+    } catch (err) {
+      throw new Error(formatTwilioError(err, 'Failed to initialize Twilio Verify service'));
+    } finally {
+      verifyServicePromise = null;
+    }
+  })();
+
+  return verifyServicePromise;
+};
+
+/**
  * Send OTP via Twilio (Verify v2 API or Programmable Messaging API)
  */
 const sendViaTwilio = async (digits10, otp, route) => {
   const recipient = toE164(digits10);
-  const authHeader = getTwilioAuthHeader();
+  const creds = getTwilioCredentials();
+  const authHeader = getTwilioAuthHeader(creds);
 
-  if (route === 'verify') {
-    const verifySid = process.env.TWILIO_VERIFY_SERVICE_SID.trim();
+  if (route === 'verify' || route === 'verify-auto') {
+    const verifySid = await ensureVerifyServiceSid();
     const baseUrl = (process.env.TWILIO_VERIFY_BASE_URL || 'https://verify.twilio.com').replace(/\/+$/, '');
     const endpoint = `${baseUrl}/v2/Services/${verifySid}/Verifications`;
 
@@ -154,7 +288,7 @@ const sendViaTwilio = async (digits10, otp, route) => {
         success: true,
         mode: 'live',
         provider: 'Twilio',
-        route: 'verify',
+        route,
         managedVerification: true,
         requestId: response.data?.sid,
         message: `OTP sent successfully via Twilio SMS to ${recipient}`
@@ -165,7 +299,7 @@ const sendViaTwilio = async (digits10, otp, route) => {
   }
 
   // Twilio Programmable Messaging (/Messages.json)
-  const accountSid = process.env.TWILIO_ACCOUNT_SID.trim();
+  const accountSid = creds.acAccountSid;
   const baseUrl = (process.env.TWILIO_API_BASE_URL || 'https://api.twilio.com').replace(/\/+$/, '');
   const endpoint = `${baseUrl}/2010-04-01/Accounts/${accountSid}/Messages.json`;
 
@@ -217,12 +351,19 @@ const sendViaTwilio = async (digits10, otp, route) => {
 export const verifyManagedOtp = async (phone, code) => {
   const digits10 = (phone || '').toString().replace(/\D/g, '').slice(-10);
   const recipient = toE164(digits10);
-  const verifySid = (process.env.TWILIO_VERIFY_SERVICE_SID || '').trim();
-  if (!verifySid) {
+  const creds = getTwilioCredentials();
+  if (!creds.hasCredentials) {
     return {
       valid: false,
-      error: 'Twilio Verify Service SID is not configured on the server.'
+      error: 'Twilio credentials are not configured on the server.'
     };
+  }
+
+  let verifySid;
+  try {
+    verifySid = await ensureVerifyServiceSid();
+  } catch (err) {
+    return { valid: false, error: err.message };
   }
 
   const baseUrl = (process.env.TWILIO_VERIFY_BASE_URL || 'https://verify.twilio.com').replace(/\/+$/, '');
@@ -235,7 +376,7 @@ export const verifyManagedOtp = async (phone, code) => {
   try {
     const response = await axios.post(endpoint, params.toString(), {
       headers: {
-        Authorization: getTwilioAuthHeader(),
+        Authorization: getTwilioAuthHeader(creds),
         'Content-Type': 'application/x-www-form-urlencoded'
       },
       timeout: 15000
@@ -280,7 +421,7 @@ export const sendSmsOtp = async (phone, otp) => {
   if (!config.configured) {
     if (process.env.NODE_ENV === 'production' && !config.forceSimulation) {
       throw new Error(
-        'Twilio SMS is not configured. Set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_VERIFY_SERVICE_SID (or TWILIO_PHONE_NUMBER).'
+        'Twilio SMS is not configured. Set TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN (or TWILIO_API_KEY_SID + TWILIO_API_KEY_SECRET).'
       );
     }
 
@@ -293,7 +434,7 @@ export const sendSmsOtp = async (phone, otp) => {
     console.log(
       config.forceSimulation
         ? 'ℹ️  SMS_SIMULATION=true is set in .env'
-        : '💡 Tip: Add TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN & TWILIO_VERIFY_SERVICE_SID (or TWILIO_PHONE_NUMBER) in .env'
+        : '💡 Tip: Set TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN (or TWILIO_API_KEY_SID + TWILIO_API_KEY_SECRET) in .env — no Twilio phone number needed!'
     );
     console.log('======================================================\n');
 
