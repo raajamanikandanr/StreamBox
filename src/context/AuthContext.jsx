@@ -59,6 +59,41 @@ export const AuthProvider = ({ children }) => {
     }
   }, [user?.phone]);
 
+  const applyAuthSession = (res) => {
+    if (res?.user) {
+      const adminPhone = getAdminPhone();
+      const userPhone = (res.user.phone || '').toString().replace(/\D/g, '').slice(-10);
+      const role = userPhone === adminPhone ? 'admin' : (res.user.role || 'user');
+      const updatedUser = { ...res.user, role };
+      setUser(updatedUser);
+      localStorage.setItem('streambox_user', JSON.stringify(updatedUser));
+      setSubscription(res.subscription || plansApi.getCurrentSubscription());
+    }
+  };
+
+  const buildAuthError = (err, fallbackMsg) => {
+    const msg = err.response?.data?.error || err.response?.data?.message || err.message || fallbackMsg;
+    setAuthError(msg);
+    const error = new Error(msg);
+    error.notRegistered = err.response?.data?.notRegistered || err.notRegistered;
+    error.alreadyRegistered = err.response?.data?.alreadyRegistered || err.alreadyRegistered;
+    return error;
+  };
+
+  const login = async (phone) => {
+    setIsLoading(true);
+    setAuthError(null);
+    try {
+      const res = await authApi.login(phone);
+      applyAuthSession(res);
+      return res;
+    } catch (err) {
+      throw buildAuthError(err, 'Sign in failed');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const sendOtp = async (phone, mode = 'login') => {
     setIsLoading(true);
     setAuthError(null);
@@ -66,12 +101,7 @@ export const AuthProvider = ({ children }) => {
       const res = await authApi.sendOtp(phone, mode);
       return res;
     } catch (err) {
-      const msg = err.response?.data?.error || err.response?.data?.message || err.message || 'Failed to send OTP';
-      setAuthError(msg);
-      const error = new Error(msg);
-      error.notRegistered = err.response?.data?.notRegistered || err.notRegistered;
-      error.alreadyRegistered = err.response?.data?.alreadyRegistered || err.alreadyRegistered;
-      throw error;
+      throw buildAuthError(err, 'Failed to send OTP');
     } finally {
       setIsLoading(false);
     }
@@ -82,15 +112,10 @@ export const AuthProvider = ({ children }) => {
     setAuthError(null);
     try {
       const res = await authApi.register({ name, phone, planId, otp });
-      if (res.user) {
-        setUser(res.user);
-        setSubscription(res.subscription || null);
-      }
+      applyAuthSession(res);
       return res;
     } catch (err) {
-      const msg = err.response?.data?.error || err.response?.data?.message || err.message || 'Registration failed';
-      setAuthError(msg);
-      throw new Error(msg);
+      throw buildAuthError(err, 'Registration failed');
     } finally {
       setIsLoading(false);
     }
@@ -101,21 +126,10 @@ export const AuthProvider = ({ children }) => {
     setAuthError(null);
     try {
       const res = await authApi.verifyOtp(phone, otp);
-      if (res.user) {
-        const adminPhone = getAdminPhone();
-        const userPhone = (res.user.phone || '').toString().replace(/\D/g, '').slice(-10);
-        const role = userPhone === adminPhone ? 'admin' : (res.user.role || 'user');
-        const updatedUser = { ...res.user, role };
-        setUser(updatedUser);
-        localStorage.setItem('streambox_user', JSON.stringify(updatedUser));
-        // Refresh subscription
-        setSubscription(res.subscription || plansApi.getCurrentSubscription());
-      }
+      applyAuthSession(res);
       return res;
     } catch (err) {
-      const msg = err.response?.data?.error || err.response?.data?.message || err.message || 'Verification failed';
-      setAuthError(msg);
-      throw new Error(msg);
+      throw buildAuthError(err, 'Verification failed');
     } finally {
       setIsLoading(false);
     }
@@ -159,6 +173,7 @@ export const AuthProvider = ({ children }) => {
         subscription,
         isLoading,
         authError,
+        login,
         sendOtp,
         verifyOtp,
         registerUser,

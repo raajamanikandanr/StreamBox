@@ -393,10 +393,12 @@ export const verifyManagedOtp = async (phone, code) => {
     return { valid: true };
   } catch (err) {
     const status = err.response?.status;
+    const data = err.response?.data;
     if (status === 404) {
+      console.warn('[Twilio Verify 404]:', data?.code || 404, data?.message || err.message);
       return {
         valid: false,
-        error: 'Verification code has expired. Please request a new OTP.'
+        error: 'Verification code has expired or was already used. Please click Resend OTP to get a new code.'
       };
     }
     const msg = formatTwilioError(err, 'Failed to verify OTP with Twilio');

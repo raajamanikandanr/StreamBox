@@ -51,7 +51,11 @@ app.get('/api/health', async (req, res) => {
 
 // Start server and initialize database
 app.listen(PORT, '0.0.0.0', async () => {
+  const smsConfig = getSmsConfig();
   console.log(`[StreamBox Server] Backend running at http://0.0.0.0:${PORT} (Local & Network)`);
+  console.log(
+    `[StreamBox SMS] Provider=${smsConfig.provider} Route=${smsConfig.route} Mode=${smsConfig.mode} Auth=${smsConfig.authType}`
+  );
   console.log('[StreamBox Server] Connecting to PostgreSQL database...');
   await seedDatabase();
 });

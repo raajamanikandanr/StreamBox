@@ -158,10 +158,83 @@ apiClient.interceptors.response.use((response) => {
 // Flag to use mock fallback: set to false so requests always go to PostgreSQL
 const USE_MOCK_FALLBACK = false;
 
+const persistSession = (data) => {
+  if (data?.user) {
+    localStorage.setItem(USER_KEY, JSON.stringify(data.user));
+  }
+  if (data?.subscription) {
+    localStorage.setItem(SUB_KEY, JSON.stringify(data.subscription));
+  }
+};
+
+const createAuthError = (err) => {
+  const error = new Error(err.response.data.error);
+  error.notRegistered = err.response.data.notRegistered;
+  error.alreadyRegistered = err.response.data.alreadyRegistered;
+  return error;
+};
+
 /**
  * Auth API
  */
 export const authApi = {
+  login: async (phone) => {
+    try {
+      const res = await apiClient.post('/auth/login', { phone });
+      persistSession(res.data);
+      return res.data;
+    } catch (err) {
+      if (err.response?.data?.error) {
+        throw createAuthError(err);
+      }
+      if (USE_MOCK_FALLBACK && (!err.response || err.code === 'ERR_NETWORK')) {
+        await new Promise((r) => setTimeout(r, 300));
+        const cleanPhone = (phone || '').toString().replace(/\D/g, '').slice(-10);
+        const usersDb = getRegisteredUsers();
+        const userRecord = usersDb.find((u) => u.phone === cleanPhone);
+
+        if (!userRecord) {
+          const error = new Error('This mobile number is not registered. Please register first to start streaming.');
+          error.notRegistered = true;
+          throw error;
+        }
+
+        const adminPhone = getAdminPhone();
+        const role = cleanPhone === adminPhone ? 'admin' : userRecord.role || 'user';
+        const user = {
+          id: userRecord.id,
+          name: userRecord.name || 'User',
+          phone: userRecord.phone,
+          role,
+          createdAt: userRecord.createdAt || new Date().toISOString()
+        };
+
+        const planNames = { mobile: 'Mobile', super: 'Super', premium: 'Premium 4K' };
+        const subPlanId = userRecord.planId || 'super';
+        const expiry = new Date();
+        expiry.setMonth(expiry.getMonth() + 1);
+
+        const sub = userRecord.subscription || DEMO_PHONE_PLANS[cleanPhone] || {
+          planId: subPlanId,
+          planName: planNames[subPlanId] || 'Super',
+          status: 'active',
+          startedAt: new Date().toISOString(),
+          expiresAt: expiry.toISOString()
+        };
+
+        const payload = {
+          success: true,
+          user,
+          subscription: sub,
+          token: 'mock-jwt-token-' + Date.now()
+        };
+        persistSession(payload);
+        return payload;
+      }
+      throw err;
+    }
+  },
+
   sendOtp: async (phone, mode = 'login') => {
     try {
       const res = await apiClient.post('/auth/send-otp', { phone, mode });
@@ -203,19 +276,15 @@ export const authApi = {
     }
   },
 
-  register: async ({ name, phone, planId = 'super', otp = '123456' }) => {
+  register: async ({ name, phone, planId = 'super', otp }) => {
     try {
-      const res = await apiClient.post('/auth/register', { name, phone, planId, otp });
-      if (res.data?.user) {
-        localStorage.setItem(USER_KEY, JSON.stringify(res.data.user));
-      }
-      if (res.data?.subscription) {
-        localStorage.setItem(SUB_KEY, JSON.stringify(res.data.subscription));
-      }
+      const payload = otp ? { name, phone, planId, otp } : { name, phone, planId };
+      const res = await apiClient.post('/auth/register', payload);
+      persistSession(res.data);
       return res.data;
     } catch (err) {
       if (err.response?.data?.error) {
-        throw new Error(err.response.data.error);
+        throw createAuthError(err);
       }
       if (USE_MOCK_FALLBACK && (!err.response || err.code === 'ERR_NETWORK')) {
         await new Promise((r) => setTimeout(r, 500));
@@ -227,10 +296,6 @@ export const authApi = {
           const error = new Error('This mobile number is already registered. Please sign in instead.');
           error.alreadyRegistered = true;
           throw error;
-        }
-
-        if (otp !== '123456') {
-          throw new Error('Invalid verification code. Please enter 123456.');
         }
 
         const adminPhone = getAdminPhone();

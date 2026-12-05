@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend Lint & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run linter (oxlint)
+        run: npm run lint
+
+      - name: Build production bundle
+        run: npm run build
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '/api' }}
+          VITE_ADMIN_PHONE: ${{ vars.VITE_ADMIN_PHONE || '8122850816' }}
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: streambox-dist
+          path: dist
+          retention-days: 7
+
+  backend:
+    name: Backend Syntax, DB Migration & Smoke Test
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: streambox
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d streambox"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/streambox?sslmode=disable
+      PGSSL: 'false'
+      PORT: '5000'
+      ADMIN_PHONE: '8122850816'
+      SMS_SIMULATION: 'true'
+      ALLOW_TEST_OTP: 'true'
+      MEDIA_BASE_URL: https://test-streams.mux.dev
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check backend JS syntax
+        run: find server -name '*.js' -print0 | xargs -0 -n1 node --check
+
+      - name: Run database migrations and seed
+        run: |
+          npm run db:migrate
+          npm run db:seed
+
+      - name: Start server and run API smoke test
+        run: |
+          node server/index.js &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+
+          node --input-type=module -e '
+            const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+            async function run() {
+              let health = null;
+              for (let i = 0; i < 30; i++) {
+                try {
+                  const res = await fetch("http://127.0.0.1:5000/api/health");
+                  if (res.ok) {
+                    const data = await res.json();
+                    if (data.status === "ok" && data.database === "connected") {
+                      health = data;
+                      break;
+                    }
+                  }
+                } catch {}
+                await wait(1000);
+              }
+
+              if (!health) {
+                throw new Error("Server /api/health did not become ready with connected database.");
+              }
+              console.log("Health OK:", JSON.stringify(health));
+
+              const plansRes = await fetch("http://127.0.0.1:5000/api/plans");
+              if (!plansRes.ok) throw new Error("/api/plans failed with " + plansRes.status);
+              const plans = await plansRes.json();
+              if (!Array.isArray(plans) || plans.length < 3) {
+                throw new Error("Expected at least 3 seeded plans, got: " + JSON.stringify(plans));
+              }
+              console.log("Plans OK:", plans.length);
+
+              const moviesRes = await fetch("http://127.0.0.1:5000/api/movies");
+              if (!moviesRes.ok) throw new Error("/api/movies failed with " + moviesRes.status);
+              const movies = await moviesRes.json();
+              if (!Array.isArray(movies) || movies.length < 1) {
+                throw new Error("Expected seeded movies, got: " + JSON.stringify(movies));
+              }
+              console.log("Movies OK:", movies.length);
+
+              const smsRes = await fetch("http://127.0.0.1:5000/api/auth/sms-status");
+              if (!smsRes.ok) throw new Error("/api/auth/sms-status failed with " + smsRes.status);
+              const sms = await smsRes.json();
+              if (sms.mode !== "simulation") {
+                throw new Error("Expected simulation SMS mode in CI, got: " + JSON.stringify(sms));
+              }
+              console.log("SMS Status OK:", JSON.stringify(sms));
+
+              const loginRes = await fetch("http://127.0.0.1:5000/api/auth/login", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ phone: "9876500001" })
+              });
+              if (!loginRes.ok) throw new Error("/api/auth/login failed with " + loginRes.status);
+              const loginData = await loginRes.json();
+              if (!loginData.success || loginData.user?.phone !== "9876500001") {
+                throw new Error("Unexpected /api/auth/login payload: " + JSON.stringify(loginData));
+              }
+              console.log("Direct Login OK:", loginData.user.phone);
+            }
+
+            run().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          '

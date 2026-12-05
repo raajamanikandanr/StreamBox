@@ -185,6 +185,60 @@ const PLAN_NAMES = {
   premium: 'Premium 4K'
 };
 
+const isOtpVerificationRequired = () => process.env.ENABLE_OTP_VERIFICATION === 'true';
+
+const buildAuthResponse = async (user, digits10) => {
+  const adminPhone = (process.env.ADMIN_PHONE || '8122850816').toString().replace(/\D/g, '').slice(-10);
+  const expectedRole = digits10 === adminPhone ? 'admin' : (user.role || 'user');
+
+  let subscription = user.subscription || null;
+
+  // Try fetching active subscription from DB if available
+  try {
+    const subRes = await query(
+      `SELECT * FROM subscriptions 
+       WHERE user_id = $1 AND status = 'active'
+       ORDER BY started_at DESC LIMIT 1`,
+      [user.id]
+    );
+    if (subRes.rows.length > 0) {
+      const sub = subRes.rows[0];
+      subscription = {
+        planId: sub.plan_id,
+        planName: sub.plan_name,
+        status: sub.status,
+        startedAt: sub.started_at,
+        expiresAt: sub.expires_at
+      };
+    }
+  } catch {
+    // ignore db error, use fallback
+  }
+
+  if (!subscription) {
+    const planId = user.planId || 'super';
+    subscription = {
+      planId,
+      planName: PLAN_NAMES[planId] || 'Super',
+      status: 'active',
+      startedAt: new Date().toISOString()
+    };
+  }
+
+  return {
+    success: true,
+    user: {
+      id: user.id,
+      name: user.name || 'User',
+      phone: user.phone,
+      role: expectedRole,
+      createdAt: user.created_at || new Date().toISOString()
+    },
+    subscription,
+    token: 'jwt-auth-token-' + Date.now()
+  };
+};
+
 // In-memory fallback registry if database is offline or VPN disconnected
 const memoryUsers = new Map([
   ['8122850816', { id: 'usr_admin', name: 'Mani Admin', phone: '8122850816', role: 'admin', planId: 'premium', planName: 'Admin Premium 4K' }],
@@ -301,12 +355,13 @@ router.post('/register', async (req, res) => {
     const validPlans = ['mobile', 'super', 'premium'];
     const chosenPlan = validPlans.includes(planId) ? planId : 'super';
 
-    // Verify OTP sent via SMS
-    const otpCheck = await checkOtpValidity(digits10, otp);
-    if (!otpCheck.valid) {
-      return res.status(400).json({ error: otpCheck.error });
+    if (isOtpVerificationRequired()) {
+      const otpCheck = await checkOtpValidity(digits10, otp);
+      if (!otpCheck.valid) {
+        return res.status(400).json({ error: otpCheck.error });
+      }
+      await deleteStoredOtp(digits10);
     }
-    await deleteStoredOtp(digits10);
 
     const existingUser = await findUserByPhone(digits10);
     if (existingUser) {
@@ -469,6 +524,30 @@ router.post('/sync', async (req, res) => {
   }
 });
 
+// POST /api/auth/login (Direct 10-digit mobile sign-in without OTP)
+router.post('/login', async (req, res) => {
+  try {
+    const { phone } = req.body;
+    const digits10 = (phone || '').toString().replace(/\D/g, '').slice(-10);
+    if (!digits10 || digits10.length !== 10) {
+      return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number' });
+    }
+
+    const user = await findUserByPhone(digits10);
+    if (!user) {
+      return res.status(404).json({
+        error: 'This mobile number is not registered. Please register first to start streaming.',
+        notRegistered: true
+      });
+    }
+
+    res.json(await buildAuthResponse(user, digits10));
+  } catch (error) {
+    console.error('Error signing in:', error);
+    res.status(500).json({ error: error.message || 'Failed to sign in' });
+  }
+});
+
 // POST /api/auth/verify-otp
 router.post('/verify-otp', async (req, res) => {
   try {
@@ -478,13 +557,13 @@ router.post('/verify-otp', async (req, res) => {
       return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number' });
     }
 
-    // Verify OTP code
-    const otpCheck = await checkOtpValidity(digits10, otp);
-    if (!otpCheck.valid) {
-      return res.status(400).json({ error: otpCheck.error });
+    if (isOtpVerificationRequired()) {
+      const otpCheck = await checkOtpValidity(digits10, otp);
+      if (!otpCheck.valid) {
+        return res.status(400).json({ error: otpCheck.error });
+      }
+      await deleteStoredOtp(digits10);
     }
-
-    await deleteStoredOtp(digits10);
 
     const user = await findUserByPhone(digits10);
 
@@ -495,55 +574,7 @@ router.post('/verify-otp', async (req, res) => {
       });
     }
 
-    const adminPhone = (process.env.ADMIN_PHONE || '8122850816').toString().replace(/\D/g, '').slice(-10);
-    const expectedRole = digits10 === adminPhone ? 'admin' : (user.role || 'user');
-
-    let subscription = user.subscription || null;
-
-    // Try fetching active subscription from DB if available
-    try {
-      const subRes = await query(
-        `SELECT * FROM subscriptions 
-         WHERE user_id = $1 AND status = 'active'
-         ORDER BY started_at DESC LIMIT 1`,
-        [user.id]
-      );
-      if (subRes.rows.length > 0) {
-        const sub = subRes.rows[0];
-        subscription = {
-          planId: sub.plan_id,
-          planName: sub.plan_name,
-          status: sub.status,
-          startedAt: sub.started_at,
-          expiresAt: sub.expires_at
-        };
-      }
-    } catch {
-      // ignore db error, use fallback
-    }
-
-    if (!subscription) {
-      const planId = user.planId || 'super';
-      subscription = {
-        planId,
-        planName: PLAN_NAMES[planId] || 'Super',
-        status: 'active',
-        startedAt: new Date().toISOString()
-      };
-    }
-
-    res.json({
-      success: true,
-      user: {
-        id: user.id,
-        name: user.name || 'User',
-        phone: user.phone,
-        role: expectedRole,
-        createdAt: user.created_at || new Date().toISOString()
-      },
-      subscription,
-      token: 'jwt-auth-token-' + Date.now()
-    });
+    res.json(await buildAuthResponse(user, digits10));
   } catch (error) {
     console.error('Error verifying OTP:', error);
     res.status(500).json({ error: error.message || 'Failed to verify OTP' });
