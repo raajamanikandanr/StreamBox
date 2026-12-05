@@ -15,8 +15,13 @@ const checkOtpValidity = async (digits10, inputOtp) => {
   }
 
   const stored = otpStore.get(digits10);
-  const isDemo = digits10.startsWith('98765000') || process.env.ALLOW_TEST_OTP === 'true';
-  const isMasterOtp = cleanOtp === '123456' && (isDemo || !isSmsConfigured());
+  const isProd = process.env.NODE_ENV === 'production';
+  const allowTestOtp = process.env.ALLOW_TEST_OTP === 'true';
+  const allowSimulation = process.env.SMS_SIMULATION === 'true';
+  const isDemo = digits10.startsWith('98765000') && (!isProd || allowTestOtp);
+  const isMasterOtp =
+    cleanOtp === '123456' &&
+    (allowTestOtp || (!isProd && (isDemo || !isSmsConfigured())) || (isProd && allowSimulation));
 
   if (!stored && !isMasterOtp) {
     return { valid: false, error: 'No active OTP found. Please request a new OTP code.' };
@@ -126,7 +131,9 @@ router.post('/send-otp', async (req, res) => {
     }
 
     // Generate fresh 6-digit OTP
-    const isDemo = digits10.startsWith('98765000');
+    const isProd = process.env.NODE_ENV === 'production';
+    const allowTestOtp = process.env.ALLOW_TEST_OTP === 'true';
+    const isDemo = digits10.startsWith('98765000') && (!isProd || allowTestOtp);
     const otp = isDemo && !isSmsConfigured() ? '123456' : generateOtp();
 
     // Dispatch via configured SMS provider
