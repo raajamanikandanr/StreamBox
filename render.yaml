@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: streambox
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm run db:migrate && npm run server
+    healthCheckPath: /api/health
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: PGSSL
+        value: "false"
+      - key: ADMIN_PHONE
+        value: "8122850816"
+      - key: MEDIA_BASE_URL
+        value: https://test-streams.mux.dev
+      - key: SMS_SIMULATION
+        value: "true"
